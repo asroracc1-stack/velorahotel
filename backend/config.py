@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     HOST: str = "0.0.0.0"
     PORT: int = 8000
     GEMINI_API_KEY: str = ""
+    GROQ_API_KEY: str = ""
     
     ADMIN_USERNAME: str = "asrorsuperadmin"
     ADMIN_PASSWORD: str = "ilhomhamdamarguba"

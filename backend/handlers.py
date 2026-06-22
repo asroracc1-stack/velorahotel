@@ -3,7 +3,7 @@ import logging
 from aiogram import Router, F, Bot
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message, CallbackQuery, InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
 from backend.config import settings
 from backend.database import db
 from backend.states import RegistrationStates, BookingStates, AdminStates
@@ -36,6 +36,28 @@ if settings.GEMINI_API_KEY:
     except Exception as e:
         logger.error(f"Failed to initialize Gemini AI client: {e}")
 
+# Initialize Groq Client for Voice-to-Text Whisper API
+import os
+import uuid
+from groq import AsyncGroq
+
+groq_client = None
+if settings.GROQ_API_KEY:
+    try:
+        groq_client = AsyncGroq(api_key=settings.GROQ_API_KEY)
+        logger.info("Successfully initialized Groq AI client.")
+    except Exception as e:
+        logger.error(f"Failed to initialize Groq AI client: {e}")
+else:
+    # Also check env variable directly just in case
+    env_groq_key = os.environ.get("GROQ_API_KEY")
+    if env_groq_key:
+        try:
+            groq_client = AsyncGroq(api_key=env_groq_key)
+            logger.info("Successfully initialized Groq AI client from environment.")
+        except Exception as e:
+            logger.error(f"Failed to initialize Groq AI client from environment: {e}")
+
 # Helper: Get translation language code for a user
 async def get_user_lang(tg_id: str) -> str:
     user = db.get_user(tg_id)
@@ -49,34 +71,183 @@ def is_room_available(room: dict) -> bool:
     status = str(room.get("Status")).strip().lower()
     return status in ["available", "bo'sh", "bo`sh", "bosh"]
 
+
+import re
+
+def get_gemini_system_instruction() -> str:
+    # Fetch rooms from DB
+    try:
+        rooms = db.get_all_rooms_raw()
+    except Exception as err:
+        logger.error(f"Error fetching rooms for system instruction: {err}")
+        rooms = []
+        
+    # Group rooms by type for a concise summary
+    room_types_summary = {}
+    for r in rooms:
+        rtype = r.get("Room Type", "Standard")
+        if rtype not in room_types_summary:
+            room_types_summary[rtype] = {
+                "price": r.get("Price", 80),
+                "desc": r.get("Description", ""),
+                "image": r.get("Image URL", ""),
+                "numbers": []
+            }
+        room_types_summary[rtype]["numbers"].append(str(r.get("Room Number", "")))
+        
+    rooms_text = ""
+    for rtype, info in room_types_summary.items():
+        rooms_text += (
+            f"- **{rtype} xonasi**: Narxi ${info['price']}/kun. Xonalar: {', '.join(info['numbers'])}.\n"
+            f"  Ta'rif: {info['desc']}\n"
+            f"  Rasm URL: {info['image']}\n"
+        )
+        
+    system_instruction = (
+        "Siz Velora Hotel mehmonxonasining aqlli, xushmuomala va premium AI yordamchisiz (Concierge). "
+        "Mehmonxona Toshkent markazida joylashgan. Telefon: +998 71 123 45 67. "
+        "Karta egasi Ahror Fayzullayev.\n\n"
+        "Mehmonxonamizdagi joriy xonalar haqida ma'lumotlar:\n"
+        f"{rooms_text}\n"
+        "Foydalanuvchi qaysi tilda (O'zbek, Rus yoki Ingliz) gapirsa, o'sha tilda juda xushmuomala javob bering.\n"
+        "Agar mehmon xonalar haqida so'rasa yoki rasm/ma'lumot ko'rsatishni so'rasa (masalan, 'eng chiroyli xonaning rasmini ko'rsat', 'lyuks xona bormi', 'standard xona rasmini tashla' va h.k.), "
+        "o'sha xonaning barcha tafsilotlarini tushuntirib bering va javobingizda albatta uning Rasm URL manzilini matnda aniq ko'rsating. "
+        "Bizning telegram botimiz javobingizda rasm URL manzilini ko'rsa, uni avtomatik ravishda chiroyli foto ko'rinishida yuboradi. Shuning uchun mos xonaning rasm URL manzilini javobga qo'shishni unutmang."
+    )
+    return system_instruction
+
+async def send_concierge_response(message: Message, response_text: str):
+    # Search for any image URL inside the response
+    img_match = re.search(r'https://[^\s)"]+(?:\.jpg|\.png|\.jpeg|unsplash\.com[^\s)"]+)', response_text)
+    
+    if img_match:
+        img_url = img_match.group(0)
+        # Clean the Markdown image markup from the text if it is present
+        cleaned_text = re.sub(r'!\[.*?\]\(https://[^\s)]+\)', '', response_text)
+        # Also clean raw url if it is standing alone, but leaving text intact
+        cleaned_text = cleaned_text.replace(img_url, "").strip()
+        
+        # If the text becomes empty, give it a default description
+        if not cleaned_text:
+            cleaned_text = "Mana siz so'ragan xona ko'rinishi va ma'lumotlari:"
+            
+        try:
+            await message.answer_photo(photo=img_url, caption=cleaned_text[:1024])
+            return
+        except Exception as e:
+            logger.error(f"Failed to send image {img_url}: {e}")
+            
+    await message.answer(response_text)
+
+
 # ---------------- COMMANDS ----------------
+
+
+# ---------------- COMMANDS ----------------
+
 
 @router.message(Command("start"))
 async def cmd_start(message: Message, command: CommandObject, state: FSMContext):
     await state.clear()
-    tg_id = str(message.from_user.id)
-    username = message.from_user.username or ""
     
-    # Store deep link start parameter (e.g., book_101)
+    # Store deep link start parameter (e.g., book_101) if present
     args = command.args
-    deep_link_room = None
     if args and args.startswith("book_"):
-        deep_link_room = args.replace("book_", "")
-        await state.update_data(deep_link_room=deep_link_room)
+        await state.update_data(deep_link_room=args.replace("book_", ""))
 
+    # Prompt language choice first
+    await message.answer(
+        "🌟 Velora Hotel - Premium stay.\nChoose your language / Tilni tanlang / Выберите язык:",
+        reply_markup=get_language_keyboard()
+    )
+
+
+@router.callback_query(F.data.startswith("lang_"))
+async def callback_language(callback: CallbackQuery, state: FSMContext):
+    lang = callback.data.split("_")[1]
+    tg_id = str(callback.from_user.id)
+    
+    await state.update_data(lang=lang)
+    
     user = db.get_user(tg_id)
-    if not user:
-        # Prompt language choice
-        await message.answer(
-            "🌟 Velora Hotel - Premium stay.\nChoose your language / Tilni tanlang / Выберите язык:",
-            reply_markup=get_language_keyboard()
-        )
-    else:
-        # User is already registered
-        lang = user.get("Language", "uz")
+    if user:
+        # User is already registered in standard Users table, let's update language and show main menu
+        db.update_user_language(tg_id, lang)
         t = TRANSLATIONS[lang]
+        await callback.message.delete()
+        await callback.message.answer(t["welcome"], reply_markup=get_main_menu(lang))
+        await callback.answer()
+        return
+
+    # User is registering/syncing. Set FSM state and request contact
+    await state.set_state(RegistrationStates.waiting_for_phone)
+    
+    phone_prompt = {
+        "uz": "📱 Iltimos, shaxsingizni tasdiqlash uchun telefon raqamingizni yuboring (pastdagi tugma orqali):",
+        "ru": "📱 Пожалуйста, отправьте свой номер телефона для подтверждения личности (используя кнопку ниже):",
+        "en": "📱 Please send your phone number to verify your identity (using the button below):"
+    }.get(lang, "📱 Iltimos, shaxsingizni tasdiqlash uchun telefon raqamingizni yuboring:")
+    
+    btn_text = {
+        "uz": "📱 Telefon raqamni yuborish",
+        "ru": "📱 Отправить номер телефона",
+        "en": "📱 Send Phone Number"
+    }.get(lang, "📱 Telefon raqamni yuborish")
+    
+    keyboard = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=btn_text, request_contact=True)]],
+        resize_keyboard=True,
+        one_time_keyboard=True
+    )
+    
+    await callback.message.delete()
+    await callback.message.answer(phone_prompt, reply_markup=keyboard)
+    await callback.answer()
+
+
+@router.message(RegistrationStates.waiting_for_phone, F.contact)
+@router.message(F.contact)
+async def process_guest_contact_sync(message: Message, state: FSMContext):
+    data = await state.get_data()
+    lang = data.get("lang", "uz")
+    t = TRANSLATIONS[lang]
+    
+    phone = message.contact.phone_number
+    chat_id = str(message.chat.id)
+    f_i_sh = message.from_user.full_name or "Mehmon"
+    
+    try:
+        # Try to sync Chat_ID in "Mehmonlar" sheet if possible (AppSheet compatibility)
+        try:
+            db.find_and_sync_guest(phone, chat_id)
+        except Exception as sync_err:
+            logger.warning(f"Sheets guest sync bypassed: {sync_err}")
+            
+        # Try to register user in standard Users table
+        try:
+            db.create_user(
+                tg_id=chat_id,
+                language=lang,
+                name=f_i_sh,
+                phone=phone,
+                username=message.from_user.username or ""
+            )
+        except Exception as db_err:
+            logger.warning(f"Could not register user in Sheets: {db_err}")
+
+        # Localized confirmation message
+        success_msg = {
+            "uz": "✅ Telefon raqamingiz muvaffaqiyatli tasdiqlandi! Velora Hotel ekotizimiga xush kelibsiz.",
+            "ru": "✅ Ваш номер телефона успешно подтвержден! Добро пожаловать в экосистему Velora Hotel.",
+            "en": "✅ Your phone number has been successfully verified! Welcome to Velora Hotel ecosystem."
+        }.get(lang, "✅ Telefon raqamingiz muvaffaqiyatli tasdiqlandi!")
+
+        # Retrieve pending deep link booking details
+        deep_link_room = data.get("deep_link_room")
+        await state.clear()
         
-        # If deep link booking is present, skip directly to booking flow
+        await message.answer(success_msg, reply_markup=get_main_menu(lang))
+        
         if deep_link_room:
             room = db.get_room(deep_link_room)
             if room and is_room_available(room):
@@ -91,103 +262,12 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
                     )
                 )
                 await message.answer(t["ask_days"])
-                return
-            elif room:
-                await message.answer(f"Room {deep_link_room} is currently {room['Status']}.")
-        
-        await message.answer(t["welcome"], reply_markup=get_main_menu(lang))
+            
+    except Exception as e:
+        logger.error(f"Error in process_guest_contact_sync: {e}", exc_info=True)
+        await message.answer(f"⚠️ Xatolik yuz berdi: {str(e)}")
 
-# ---------------- REGISTRATION FLOW ----------------
 
-@router.callback_query(F.data.startswith("lang_"))
-async def callback_language(callback: CallbackQuery, state: FSMContext):
-    lang = callback.data.split("_")[1]
-    tg_id = str(callback.from_user.id)
-    
-    user = db.get_user(tg_id)
-    if user:
-        # User exists, just updating settings language
-        db.update_user_language(tg_id, lang)
-        t = TRANSLATIONS[lang]
-        await callback.message.delete()
-        await callback.message.answer(t["reg_success"], reply_markup=get_main_menu(lang))
-        await callback.answer()
-        return
-
-    # User is registering
-    t = TRANSLATIONS[lang]
-    await state.update_data(lang=lang)
-    await callback.message.delete()
-    await callback.message.answer(
-        t["welcome"],
-        reply_markup=get_register_keyboard(lang)
-    )
-    await callback.answer()
-
-@router.message(F.text.in_([TRANSLATIONS["uz"]["register_btn"], TRANSLATIONS["ru"]["register_btn"], TRANSLATIONS["en"]["register_btn"]]))
-async def start_registration(message: Message, state: FSMContext):
-    data = await state.get_data()
-    lang = data.get("lang", "uz")
-    t = TRANSLATIONS[lang]
-    
-    await state.set_state(RegistrationStates.waiting_for_name)
-    await message.answer(t["ask_name"])
-
-@router.message(RegistrationStates.waiting_for_name)
-async def process_name(message: Message, state: FSMContext):
-    name = message.text.strip()
-    data = await state.get_data()
-    lang = data.get("lang", "uz")
-    t = TRANSLATIONS[lang]
-    
-    await state.update_data(full_name=name)
-    await state.set_state(RegistrationStates.waiting_for_phone)
-    await message.answer(t["ask_phone"], reply_markup=get_phone_keyboard(lang))
-
-@router.message(RegistrationStates.waiting_for_phone, F.contact)
-@router.message(RegistrationStates.waiting_for_phone, F.text.regexp(r"^\+?[0-9]{9,15}$"))
-async def process_phone(message: Message, state: FSMContext):
-    data = await state.get_data()
-    lang = data.get("lang", "uz")
-    t = TRANSLATIONS[lang]
-    
-    if message.contact:
-        phone = message.contact.phone_number
-    else:
-        phone = message.text.strip()
-        
-    tg_id = str(message.from_user.id)
-    username = message.from_user.username or ""
-    
-    # Save to sheets
-    db.create_user(
-        tg_id=tg_id,
-        language=lang,
-        name=data["full_name"],
-        phone=phone,
-        username=username
-    )
-    
-    # Check deep link start parameter
-    deep_link_room = data.get("deep_link_room")
-    
-    await state.clear()
-    await message.answer(t["reg_success"], reply_markup=get_main_menu(lang))
-    
-    if deep_link_room:
-        room = db.get_room(deep_link_room)
-        if room and is_room_available(room):
-            await state.update_data(room_number=deep_link_room, price=float(room["Price"]))
-            await state.set_state(BookingStates.waiting_for_days)
-            await message.answer(
-                t["room_detail"].format(
-                    number=room["Room Number"],
-                    type=room["Room Type"],
-                    price=room["Price"],
-                    desc=room["Description"]
-                )
-            )
-            await message.answer(t["ask_days"])
 
 # ---------------- MAIN REPLY MENU HANDLERS ----------------
 
@@ -665,6 +745,106 @@ async def admin_users_callback(callback: CallbackQuery):
     await callback.answer()
 
 
+# ---------------- OVOZLI XABARLAR BILAN ISHLASH (GROQ WHISPER + GEMINI) ----------------
+
+@router.message(F.voice)
+async def voice_message_handler(message: Message, state: FSMContext, bot: Bot):
+    # Check if the user is in any FSM state
+    current_state = await state.get_state()
+    if current_state is not None:
+        return
+
+    # Check if Groq client is configured
+    if not groq_client:
+        await message.answer("Tizimda Groq API tokeni sozlanmagan. Iltimos, .env faylida GROQ_API_KEY ni sozlang.")
+        return
+
+    temp_filepath = None
+    try:
+        # Notify user that transcription is in progress
+        status_msg = await message.answer("🎤 Ovozli xabaringiz qabul qilindi, matnga o'girilmoqda...")
+        await message.bot.send_chat_action(chat_id=message.chat.id, action="upload_voice")
+
+        # Define temporary local ogg file path
+        voice = message.voice
+        file_id = voice.file_id
+        temp_filename = f"voice_{message.from_user.id}_{uuid.uuid4().hex}.ogg"
+        temp_filepath = settings.UPLOADS_DIR / temp_filename
+
+        # Download the voice file asynchronously
+        await bot.download(file_id, destination=str(temp_filepath))
+
+        # Groq API Whisper transcription with fallback and prompt to guide recognition
+        prompt_text = "Velora Hotel, lyuks xona, standart xona, oilaviy xona, rasm, narxi, bron qilish, Toshkent, rasm ko'rsat"
+        with open(temp_filepath, "rb") as file_to_transcribe:
+            try:
+                response = await groq_client.audio.transcriptions.create(
+                    file=(temp_filename, file_to_transcribe),
+                    model="whisper-large-v3-turbo",
+                    language="uz",
+                    prompt=prompt_text
+                )
+            except Exception as turbo_err:
+                logger.warning(f"Whisper-turbo failed ({turbo_err}). Trying whisper-large-v3 fallback...")
+                file_to_transcribe.seek(0)
+                response = await groq_client.audio.transcriptions.create(
+                    file=(temp_filename, file_to_transcribe),
+                    model="whisper-large-v3",
+                    language="uz",
+                    prompt=prompt_text
+                )
+        
+        user_text = response.text.strip() if response.text else ""
+
+        if not user_text:
+            await status_msg.delete()
+            await message.answer("Kechirasiz, ovozli xabardan hech qanday matn aniqlanmadi. Iltimos, aniqroq gapirib qayta yuboring.")
+            return
+
+        # Delete status message
+        await status_msg.delete()
+        
+        # Now pass the transcribed text to Gemini AI concierge
+        if not gemini_client:
+            await message.answer(f"🗣 **Siz dedingiz:** {user_text}\n\n⚠️ Gemini AI yordamchisi hozirda faol emas.")
+            return
+            
+        system_instruction = get_gemini_system_instruction()
+        
+        await message.bot.send_chat_action(chat_id=message.chat.id, action="typing")
+        
+        gemini_response = gemini_client.models.generate_content(
+            model='gemini-2.5-flash',
+            contents=user_text,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction
+            )
+        )
+        
+        if gemini_response.text:
+            await message.answer(f"🗣 **Siz dedingiz:** {user_text}")
+            await send_concierge_response(message, gemini_response.text)
+        else:
+            await message.answer(f"🗣 **Siz dedingiz:** {user_text}\n\nKechirasiz, javobni tayyorlashda muammo yuz berdi.")
+
+    except Exception as e:
+        logger.error(f"Error in voice handler: {e}", exc_info=True)
+        err_msg = str(e)
+        if "rate_limit" in err_msg.lower() or "limit" in err_msg.lower() or "429" in err_msg:
+            await message.answer("⚠️ Groq API so'rovlar cheklovi (Rate Limit) faollashdi. Odatda bepul Groq tokenlarida daqiqasiga 3 tagacha ovozli so'rovga ruxsat beriladi. Iltimos, 1 daqiqa kutib qayta urinib ko'ring.")
+        else:
+            await message.answer(f"⚠️ Ovozli xabarni matnga o'girishda xatolik yuz berdi: {err_msg}")
+        
+    finally:
+        # Cleanup temporary file
+        if temp_filepath and os.path.exists(temp_filepath):
+            try:
+                os.remove(temp_filepath)
+                logger.info(f"Temporary file {temp_filepath} deleted successfully.")
+            except Exception as cleanup_err:
+                logger.error(f"Failed to delete temporary file {temp_filepath}: {cleanup_err}")
+
+
 # ---------------- AQLLI GEMINI AI KONSYERJ INTEGRATSIYASI ----------------
 
 @router.message(F.text)
@@ -699,12 +879,7 @@ async def gemini_chat_handler(message: Message, state: FSMContext):
         return
 
     # Call Gemini API
-    system_instruction = (
-        "Siz Velora Hotel mehmonxonasining aqlli, xushmuomala va lyuks yordamchisiz. "
-        "Mehmonxona Toshkent markazida joylashgan. Telefon: +998 71 123 45 67. "
-        "Karta egasi Ahror Fayzullayev. Foydalanuvchi qaysi tilda (O'zbek yoki Rus) gapirsa, "
-        "o'sha tilda professional javob bering. Mehmonxona qoidalari va xizmatlari haqida chiroyli ma'lumot bering."
-    )
+    system_instruction = get_gemini_system_instruction()
     
     await message.bot.send_chat_action(chat_id=message.chat.id, action="typing")
     
@@ -717,9 +892,10 @@ async def gemini_chat_handler(message: Message, state: FSMContext):
             )
         )
         if response.text:
-            await message.answer(response.text)
+            await send_concierge_response(message, response.text)
         else:
             await message.answer("Kechirasiz, savolingizni tushuna olmadim.")
     except Exception as e:
         logger.error(f"Gemini API error: {e}")
         await message.answer("Kechirasiz, javob olishda xatolik yuz berdi. Iltimos, keyinroq qayta urinib ko'ring.")
+

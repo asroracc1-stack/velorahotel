@@ -47,7 +47,55 @@ class FallbackDatabase:
             })
             
         self.bookings: List[Dict[str, Any]] = []
-        logger.info("Initialized mock database fallback state with 30 rooms.")
+        
+        # Mock guests list (Mehmonlar)
+        self.guests = [
+            {
+                "Mehmon_ID": "G-101",
+                "F_I_SH": "Ahror Fayzullayev",
+                "Telefon": "+998901234567",
+                "Pasport_ID": "AA1234567",
+                "Sodiqlik_Statusi": "VIP",
+                "Chat_ID": "",
+                "Umumiy_Narx": 1500000,
+                "Tolandi": 500000
+            },
+            {
+                "Mehmon_ID": "G-102",
+                "F_I_SH": "Ilhom Hamdamov",
+                "Telefon": "+998933333333",
+                "Pasport_ID": "AB7654321",
+                "Sodiqlik_Statusi": "Gold",
+                "Chat_ID": "",
+                "Umumiy_Narx": 2800000,
+                "Tolandi": 1000000
+            },
+            {
+                "Mehmon_ID": "G-103",
+                "F_I_SH": "Asror Fayzullayev",
+                "Telefon": "+998914632410",
+                "Pasport_ID": "AA7777777",
+                "Sodiqlik_Statusi": "Platinum",
+                "Chat_ID": "",
+                "Umumiy_Narx": 3500000,
+                "Tolandi": 1500000
+            },
+            {
+                "Mehmon_ID": "G-104",
+                "F_I_SH": "Furqat Salomov",
+                "Telefon": "+998904260927",
+                "Pasport_ID": "AA9999999",
+                "Sodiqlik_Statusi": "Gold",
+                "Chat_ID": "",
+                "Umumiy_Narx": 10000000,
+                "Tolandi": 1000000
+            }
+        ]
+
+
+        
+        logger.info("Initialized mock database fallback state with 30 rooms and mock guests.")
+
 
     def get_user(self, tg_id: str) -> Optional[Dict[str, Any]]:
         for user in self.users:
@@ -175,6 +223,27 @@ class GoogleSheetsDB:
             w = self.spreadsheet.add_worksheet(title="Bookings", rows=1000, cols=8)
             w.append_row(["Booking ID", "User ID", "Room Number", "Days", "Total Price", "Receipt URL", "Status", "Created At"])
             logger.info("Created Bookings sheet.")
+
+        # Ensure Mehmonlar sheet
+        try:
+            self.spreadsheet.worksheet("Mehmonlar")
+        except gspread.exceptions.WorksheetNotFound:
+            w = self.spreadsheet.add_worksheet(title="Mehmonlar", rows=1000, cols=8)
+            w.append_row(["Mehmon_ID", "F_I_SH", "Telefon", "Pasport_ID", "Sodiqlik_Statusi", "Chat_ID", "Umumiy_Narx", "Tolandi"])
+            # Populate with initial mock guests
+            for guest in self.fallback_db.guests:
+                w.append_row([
+                    guest["Mehmon_ID"],
+                    guest["F_I_SH"],
+                    guest["Telefon"],
+                    guest["Pasport_ID"],
+                    guest["Sodiqlik_Statusi"],
+                    guest["Chat_ID"],
+                    guest["Umumiy_Narx"],
+                    guest["Tolandi"]
+                ])
+            logger.info("Created Mehmonlar sheet with initial guests.")
+
 
     def get_user(self, tg_id: str) -> Optional[Dict[str, Any]]:
         if not self.is_connected:
@@ -373,5 +442,72 @@ class GoogleSheetsDB:
             logger.error(f"Error updating booking status: {e}")
             return self.fallback_db.update_booking_status(booking_id, status)
 
+    def find_and_sync_guest(self, phone: str, chat_id: str) -> Optional[Dict[str, Any]]:
+        # Normalize input phone number using filter(str.isdigit)
+        cleaned_input = "".join(filter(str.isdigit, phone))
+        if len(cleaned_input) == 9:
+            cleaned_input = "998" + cleaned_input
+            
+        if not self.is_connected:
+            # Fallback
+            for g in self.fallback_db.guests:
+                cleaned_g = "".join(filter(str.isdigit, str(g["Telefon"])))
+                if len(cleaned_g) == 9:
+                    cleaned_g = "998" + cleaned_g
+                if cleaned_input == cleaned_g:
+                    g["Chat_ID"] = str(chat_id)
+                    return g
+            return None
+
+        try:
+            sheet = self.spreadsheet.worksheet("Mehmonlar")
+            records = sheet.get_all_records()
+            for index, r in enumerate(records, start=2):
+                r_phone = str(r.get("Telefon") or r.get("telefon") or "").strip()
+                cleaned_r = "".join(filter(str.isdigit, r_phone))
+                if len(cleaned_r) == 9:
+                    cleaned_r = "998" + cleaned_r
+                
+                if cleaned_input == cleaned_r:
+                    # Chat_ID is Column 6 (F column)
+                    sheet.update_cell(index, 6, str(chat_id))
+                    
+                    # Safely convert to proper types
+                    def safe_num(val):
+                        if val is None or str(val).strip() == "":
+                            return 0
+                        try:
+                            val_str = str(val).replace(",", "").replace(" ", "").replace("$", "").strip()
+                            if "." in val_str:
+                                return float(val_str)
+                            return int(val_str)
+                        except ValueError:
+                            return 0
+
+                    return {
+                        "Mehmon_ID": r.get("Mehmon_ID"),
+                        "F_I_SH": r.get("F_I_SH"),
+                        "Telefon": r_phone,
+                        "Pasport_ID": r.get("Pasport_ID"),
+                        "Sodiqlik_Statusi": r.get("Sodiqlik_Statusi"),
+                        "Chat_ID": str(chat_id),
+                        "Umumiy_Narx": safe_num(r.get("Umumiy_Narx")),
+                        "Tolandi": safe_num(r.get("Tolandi"))
+                    }
+            return None
+        except Exception as e:
+            logger.error(f"Error finding and syncing guest in sheets: {e}")
+            # Fallback
+            for g in self.fallback_db.guests:
+                cleaned_g = "".join(filter(str.isdigit, str(g["Telefon"])))
+                if len(cleaned_g) == 9:
+                    cleaned_g = "998" + cleaned_g
+                if cleaned_input == cleaned_g:
+                    g["Chat_ID"] = str(chat_id)
+                    return g
+            return None
+
+
 
 db = GoogleSheetsDB()
+
